@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Auto Ballooning v2 — Robust Detection</title>
+<style>
+  body{font-family:system-ui,Segoe UI,Roboto,Arial; margin:12px; background:#071425; color:#e6eef6;}
+  .wrap{max-width:1150px;margin:0 auto;display:grid;grid-template-columns:380px 1fr;gap:12px;}
+  .card{background:linear-gradient(#071428,#071022); padding:12px; border-radius:10px; border:1px solid rgba(255,255,255,0.03);}
+  label{font-size:13px;color:#9fb3c6;display:block;margin-top:8px;}
+  input, textarea, select {width:100%; padding:8px; margin-top:6px; border-radius:8px; background:transparent; color:inherit; border:1px solid rgba(255,255,255,0.04);}
+  button{background:#06b6d4; color:#022029; border:none; padding:8px 12px; border-radius:8px; cursor:pointer;}
+  .muted{color:#8ea3b6; font-size:13px;}
+  .log{font-family:monospace; font-size:13px; background:#071426; color:#bfeaf6; padding:8px; border-radius:8px; min-height:40px; overflow:auto;}
+  canvas{width:100%; background:white; border-radius:8px; display:block;}
+  .row{display:flex; gap:8px;}
+  .small{font-size:12px;color:#9fb3c6;}
+  @media (max-width:900px){ .wrap{grid-template-columns:1fr;} }
+</style>
+</head>
+<body>
+  <h2>Auto Ballooning v2 — Robust Detection</h2>
+  <div class="wrap">
+    <div class="card">
+      <label>Upload Image</label>
+      <input id="fileInput" type="file" accept="image/*">
+      <label>Labels (one per line, optional)</label>
+      <textarea id="labelsInput" placeholder="Part A&#10;Part B"></textarea>
+
+      <label>Detection method</label>
+      <select id="method">
+        <option value="contours">Contours (edge-based)</option>
+        <option value="components">Connected Components (blob-based)</option>
+      </select>
+
+      <label class="small">Binarization</label>
+      <div class="row">
+        <select id="threshMode">
+          <option value="otsu">Otsu (auto)</option>
+          <option value="adaptive">Adaptive</option>
+          <option value="manual">Manual threshold</option>
+        </select>
+        <input id="manualThresh" type="number" value="128" min="1" max="254" title="Manual threshold">
+      </div>
+
+      <div class="row">
+        <label style="flex:1"><input id="invert" type="checkbox"> Invert image</label>
+        <label style="flex:1"><input id="useMorph" type="checkbox" checked> Morph open</label>
+      </div>
+
+      <label>Morph kernel size (odd)</label>
+      <input id="morphSize" type="number" value="3" min="1" step="2">
+
+      <label>Min area (px²)</label>
+      <input id="minArea" type="number" value="200" min="1">
+
+      <label>Balloon radius / font size</label>
+      <div class="row">
+        <input id="balloonRadius" type="number" value="18" min="6">
+        <input id="fontSize" type="number" value="14" min="8">
+      </div>
+
+      <label>Start number</label>
+      <input id="startNumber" type="number" value="1" min="1">
+
+      <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;">
+        <button id="processBtn">Process</button>
+        <button id="previewBinaryBtn">Show Binary</button>
+        <button id="downloadBtn">Download PNG</button>
+        <button id="exportCsvBtn">Export CSV</button>
+        <button id="clearBtn" style="background:#ef4444;color:#fff;">Clear</button>
+      </div>
+
+      <div style="margin-top:10px;" class="muted">
+        <strong>Tips:</strong> Try Connected Components for solid filled parts; Contours for line drawings. Toggle Invert if centroids appear missing.
+      </div>
+
+      <div style="margin-top:10px;">
+        <div class="muted">Status / Console:</div>
+        <div id="log" class="log">Loading...</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div><strong>Preview</strong></div>
+        <div class="muted" id="infoBox">No image</div>
+      </div>
+      <canvas id="previewCanvas"></canvas>
+      <div class="small" id="debugCount" style="margin-top:8px;color:#bfeaf6;">Detected: 0</div>
+    </div>
+  </div>
+
+  <script src="https://docs.opencv.org/4.x/opencv.js"></script>
+
+<script>
+const logEl = document.getElementById('log');
+function log(...args){ console.log(...args); logEl.innerText = args.map(a => (typeof a==='object'?JSON.stringify(a):String(a))).join(' '); }
+
+let cvReady = false;
+if(typeof cv !== 'undefined' && cv && typeof cv.onRuntimeInitialized === 'function'){
+  cv.onRuntimeInitialized = ()=>{ cvReady = true; log('OpenCV ready'); document.getElementById('infoBox').innerText='OpenCV ready'; };
+} else {
+  // poll
+  const start = Date.now();
+  const poll = setInterval(()=>{
+    if(typeof cv !== 'undefined' && cv && typeof cv.onRuntimeInitialized === 'function'){
+      clearInterval(poll);
+      cv.onRuntimeInitialized = ()=>{ cvReady = true; log('OpenCV ready (polled)'); document.getElementById('infoBox').innerText='OpenCV ready'; };
+    } else if(Date.now() - start > 9000){
+      clearInterval(poll);
+      log('OpenCV init timed out. Use local server if needed.');
+      document.getElementById('infoBox').innerText='OpenCV not ready — try local server';
+    }
+  }, 400);
+}
+
+const fileInput = document.getElementById('fileInput');
+const previewCanvas = document.getElementById('previewCanvas');
+const ctx = previewCanvas.getContext('2d');
+let img = new Image(), origW=0, origH=0, displayScale=1;
+let balloons = [], labelsList = [];
+
+fileInput.addEventListener('change', e=>{
+  const f = e.target.files?.[0];
+  if(!f) return;
+  const url = URL.createObjectURL(f);
+  img = new Image();
+  img.onload = ()=>{
+    origW = img.width; origH = img.height;
+    const maxPreviewWidth = 1000;
+    displayScale = Math.min(1, maxPreviewWidth / origW);
+    previewCanvas.width = Math.round(origW * displayScale);
+    previewCanvas.height = Math.round(origH * displayScale);
+    ctx.clearRect(0,0,previewCanvas.width, previewCanvas.height);
+    ctx.drawImage(img, 0, 0, previewCanvas.width, previewCanvas.height);
+    document.getElementById('infoBox').innerText = `Loaded ${origW}×${origH}`;
+    log('Image loaded', origW, origH);
+    balloons = [];
+    document.getElementById('debugCount').innerText = 'Detected: 0';
+  };
+  img.onerror = ()=>{ log('Image load error'); document.getElementById('infoBox').innerText='Image load error'; };
+  img.src = url;
+});
+
+function readLabels(){ const t = document.getElementById('labelsInput').value.trim(); return t ? t.split(/\r?\n/).map(s=>s.trim()).filter(Boolean) : []; }
+
+document.getElementById('processBtn').addEventListener('click', async ()=>{
+  if(!img.src){ alert('Upload image first'); return; }
+  if(!cvReady){ alert('OpenCV not ready — wait or run local server'); return; }
+  await processImage(false);
+});
+
+document.getElementById('previewBinaryBtn').addEventListener('click', async ()=>{
+  if(!img.src){ alert('Upload image first'); return; }
+  if(!cvReady){ alert('OpenCV not ready'); return; }
+  await processImage(true); // show binary preview
+});
+
+async function processImage(showBinary){
+  try{
+    // prepare temporary canvas capped in size
+    const capW = Math.min(origW, 1400);
+    const scale = capW / origW;
+    const capH = Math.round(origH * scale);
+    const tmp = document.createElement('canvas'); tmp.width = capW; tmp.height = capH;
+    const tctx = tmp.getContext('2d'); tctx.drawImage(img, 0, 0, capW, capH);
+
+    // params
+    const method = document.getElementById('method').value;
+    const threshMode = document.getElementById('threshMode').value;
+    const manualThresh = Number(document.getElementById('manualThresh').value) || 128;
+    const invert = document.getElementById('invert').checked;
+    const useMorph = document.getElementById('useMorph').checked;
+    let morphSize = Number(document.getElementById('morphSize').value) || 3;
+    if(morphSize % 2 === 0) morphSize = Math.max(1, morphSize-1); // ensure odd
+    const minArea = Number(document.getElementById('minArea').value) || 200;
+    const startNum = Number(document.getElementById('startNumber').value) || 1;
+
+    // read image into mat
+    let src = cv.imread(tmp);
+    let gray = new cv.Mat();
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY, 0);
+
+    // binarize
+    let bin = new cv.Mat();
+    if(threshMode === 'otsu'){
+      cv.threshold(gray, bin, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+    } else if(threshMode === 'adaptive'){
+      cv.adaptiveThreshold(gray, bin, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 11, 2);
+    } else {
+      cv.threshold(gray, bin, manualThresh, 255, cv.THRESH_BINARY);
+    }
+
+    // optional invert (useful when drawing lines are dark on white)
+    if(invert){
+      cv.bitwise_not(bin, bin);
+    }
+
+    // morphological open to separate connected parts
+    if(useMorph){
+      const ksize = new cv.Size(morphSize, morphSize);
+      const kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, ksize);
+      cv.morphologyEx(bin, bin, cv.MORPH_OPEN, kernel);
+      kernel.delete();
+    }
+
+    // At this point, binary image is ready.
+    // Detection: either contours or connected components
+    let found = [];
+    if(method === 'contours'){
+      // find external contours
+      let contours = new cv.MatVector();
+      let hierarchy = new cv.Mat();
+      cv.findContours(bin, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+      for(let i=0;i<contours.size();i++){
+        const cnt = contours.get(i);
+        const area = Math.abs(cv.contourArea(cnt));
+        if(area < minArea){ cnt.delete(); continue; }
+        const m = cv.moments(cnt, false);
+        const cx = m.m10 / (m.m00 || 1);
+        const cy = m.m01 / (m.m00 || 1);
+        found.push({cx, cy, area});
+        cnt.delete();
+      }
+      hierarchy.delete(); contours.delete();
+    } else {
+      // connected components with stats (good for filled shapes)
+      const labels = new cv.Mat();
+      const stats = new cv.Mat();
+      const centroids = new cv.Mat();
+      const nLabels = cv.connectedComponentsWithStats(bin, labels, stats, centroids, 8, cv.CV_32S);
+      const statsData = stats.data32S;
+      const centData = centroids.data64F;
+      for(let lbl=1; lbl < nLabels; lbl++){
+        const idx = lbl * 5;
+        const area = statsData[idx + 4];
+        if(area < minArea) continue;
+        const cx = centData[lbl*2];
+        const cy = centData[lbl*2 + 1];
+        found.push({cx, cy, area});
+      }
+      labels.delete(); stats.delete(); centroids.delete();
+    }
+
+    // cleanup mats we created
+    src.delete(); gray.delete();
+
+    // optionally show binary debug image
+    if(showBinary){
+      // draw binary (scale to preview canvas)
+      const debugCanvas = document.createElement('canvas');
+      debugCanvas.width = bin.cols; debugCanvas.height = bin.rows;
+      cv.imshow(debugCanvas, bin);
+      // show in preview canvas scaled
+      previewCanvas.width = Math.round(bin.cols * displayScale * (origW / capW));
+      previewCanvas.height = Math.round(bin.rows * displayScale * (origH / capH));
+      ctx.clearRect(0,0,previewCanvas.width, previewCanvas.height);
+      ctx.drawImage(debugCanvas, 0, 0, previewCanvas.width, previewCanvas.height);
+    }
+
+    // map centroids to previewCanvas coordinates and prepare balloons
+    // ensure preview canvas currently shows original image (not binary)
+    previewCanvas.width = Math.round(origW * displayScale);
+    previewCanvas.height = Math.round(origH * displayScale);
+    ctx.clearRect(0,0,previewCanvas.width, previewCanvas.height);
+    ctx.drawImage(img, 0, 0, previewCanvas.width, previewCanvas.height);
+
+    // scale from processing tmp size to preview size
+    const sx = previewCanvas.width / bin.cols;
+    const sy = previewCanvas.height / bin.rows;
+
+    // sort top->bottom then left->right
+    found.sort((a,b) => (a.cy - b.cy) || (a.cx - b.cx));
+    labelsList = readLabels();
+    balloons = [];
+    for(let i=0;i<found.length;i++){
+      const n = startNum + i;
+      const x = found[i].cx * sx;
+      const y = found[i].cy * sy;
+      const label = labelsList[i] ?? '';
+      balloons.push({x,y,number:n,label});
+    }
+
+    // draw debug centroid markers (small)
+    ctx.save();
+    for(const f of found){
+      const markX = f.cx * sx, markY = f.cy * sy;
+      ctx.beginPath();
+      ctx.fillStyle = 'rgba(255,0,70,0.9)';
+      ctx.arc(markX, markY, 3, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // draw actual balloons
+    drawAnnotated();
+
+    document.getElementById('debugCount').innerText = `Detected: ${found.length}`;
+    log(`Detection method: ${method} | Found: ${found.length}`);
+    bin.delete();
+  } catch(err){
+    console.error(err);
+    alert('Processing error — open console for details.');
+    log('Processing error: ' + err.message);
+  }
+}
+
+function drawAnnotated(){
+  if(!img.src) return;
+  // base image
+  ctx.clearRect(0,0,previewCanvas.width, previewCanvas.height);
+  ctx.drawImage(img, 0, 0, previewCanvas.width, previewCanvas.height);
+
+  const r = Number(document.getElementById('balloonRadius').value) || 18;
+  const fontSize = Number(document.getElementById('fontSize').value) || 14;
+  ctx.lineWidth = 2; ctx.font = `${fontSize}px Inter, Arial`; ctx.textAlign='center'; ctx.textBaseline='middle';
+
+  for(const b of balloons){
+    let bx = b.x + r + 8, by = b.y - r - 8;
+    if(bx + r > previewCanvas.width - 6) bx = b.x - r - 8;
+    if(by - r < 6) by = b.y + r + 8;
+    // leader
+    ctx.beginPath();
+    ctx.moveTo(b.x, b.y);
+    const midX = bx - (bx - b.x) * 0.25;
+    ctx.lineTo(midX, by);
+    ctx.lineTo(bx, by);
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.stroke();
+    // balloon
+    ctx.beginPath();
+    ctx.fillStyle = 'white'; ctx.strokeStyle = 'black'; ctx.lineWidth = 2;
+    ctx.arc(bx, by, r, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+    // number
+    ctx.fillStyle = '#001219'; ctx.fillText(String(b.number), bx, by);
+    // label
+    if(b.label){
+      ctx.textAlign='left'; ctx.fillStyle='white';
+      ctx.font = `${Math.max(12,fontSize-2)}px Inter, Arial`;
+      ctx.fillText(b.label, bx + r + 8, by + (fontSize/3));
+      ctx.textAlign='center';
+    }
+    b._bx = bx; b._by = by;
+  }
+}
+
+document.getElementById('downloadBtn').addEventListener('click', ()=>{
+  if(!img.src){ alert('No image'); return; }
+  drawAnnotated();
+  const a = document.createElement('a');
+  a.href = previewCanvas.toDataURL('image/png');
+  a.download = 'annotated.png'; a.click();
+});
+
+document.getElementById('exportCsvBtn').addEventListener('click', ()=>{
+  if(!balloons.length){ alert('No balloons'); return; }
+  const rows = [['Number','Label','X','Y']];
+  balloons.forEach(b => rows.push([b.number, `"${(b.label||'').replace(/"/g,'""')}"`, Math.round(b.x), Math.round(b.y)]));
+  const csv = rows.map(r=>r.join(',')).join('\n');
+  const blob = new Blob([csv], {type:'text/csv'}); const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download='balloons.csv'; a.click();
+});
+
+document.getElementById('clearBtn').addEventListener('click', ()=>{
+  balloons = []; ctx.clearRect(0,0,previewCanvas.width, previewCanvas.height);
+  if(img.src) ctx.drawImage(img,0,0, previewCanvas.width, previewCanvas.height);
+  document.getElementById('debugCount').innerText = 'Detected: 0';
+  log('Cleared');
+});
+
+function readLabels(){ const t = document.getElementById('labelsInput').value.trim(); return t ? t.split(/\r?\n/).map(s=>s.trim()).filter(Boolean) : []; }
+
+log('Ready. If detection returns too few shapes, try: invert / change method to components / reduce min area / enable morph open.');
+</script>
+</body>
+</html>
